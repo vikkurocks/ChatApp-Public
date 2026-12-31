@@ -602,13 +602,53 @@ io.on("connection", async socket => {
       );
       if (stillConnected) return;
 
+      let db;
+      let roomDeleted = false;
       try {
-        await pool.query("DELETE FROM users WHERE id=$1", [userId]);
-        io.to(room).emit("users:update", onlineUsersForRoom(room));
-        io.to(room).emit("system:message", `${name} left the room`);
-        await pool.query("UPDATE rooms SET last_active_at=NOW() WHERE id=$1", [room]);
+        db = await pool.connect();
+        // Serialize last-user cleanup for this room. Deleting the room cascades
+        // to messages, users, shared_videos and watch_states.
+        await db.query("BEGIN");
+        const roomRow = await db.query(
+          "SELECT id FROM rooms WHERE id=$1 FOR UPDATE",
+          [room]
+        );
+
+        if (roomRow.rowCount) {
+          // Re-check after taking the room lock: another socket for this user
+          // may have reconnected while the timer was waiting.
+          const userStillConnected = [...io.sockets.sockets.values()].some(
+            s => s.data?.room === room && s.data?.userId === userId
+          );
+
+          if (!userStillConnected) {
+            await db.query("DELETE FROM users WHERE id=$1 AND room_id=$2", [userId, room]);
+            const remaining = await db.query(
+              "SELECT COUNT(*)::int AS count FROM users WHERE room_id=$1",
+              [room]
+            );
+
+            if (remaining.rows[0].count === 0) {
+              await db.query("DELETE FROM rooms WHERE id=$1", [room]);
+              roomDeleted = true;
+            } else {
+              await db.query("UPDATE rooms SET last_active_at=NOW() WHERE id=$1", [room]);
+            }
+          }
+        }
+        await db.query("COMMIT");
+
+        if (!roomDeleted) {
+          io.to(room).emit("users:update", onlineUsersForRoom(room));
+          io.to(room).emit("system:message", `${name} left the room`);
+        } else {
+          console.log(`Room ${room} deleted after its last user left; all room data cleared.`);
+        }
       } catch (err) {
+        try { await db.query("ROLLBACK"); } catch {}
         console.error("disconnect cleanup:", err.message);
+      } finally {
+        if (db) db.release();
       }
     }, RECONNECT_GRACE_MS);
 
